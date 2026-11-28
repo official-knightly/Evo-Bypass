@@ -84,11 +84,6 @@ async function resolveWithBackend(url: string): Promise<ResolveResult> {
   }
 }
 
-type BypassResponse = {
-  success: boolean;
-  service?: string;
-  error?: string;
-};
 
 async function handle(request: NextRequest) {
   const path = getPath(request);
