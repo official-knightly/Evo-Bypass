@@ -3,18 +3,18 @@ import { NextRequest, NextResponse } from "next/server";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const BypassService = require("@/lib/server/bypass.cjs") as {
-  bypass: (url: string) => Promise<{
-    success: boolean;
-    destination?: string;
-    service?: string;
-    processingTime?: number;
-    error?: string;
-  }>;
-};
-
 const catalog = require("@/lib/server/catalog.cjs") as {
   services: Array<{ name: string; domain: string; category: string; status: string }>;
+};
+
+const BACKEND_URL = (process.env.EVO_BACKEND_URL || "https://evo-backened.onrender.com").replace(/\/+$/, "");
+
+type ResolveResult = {
+  success: boolean;
+  destination?: string;
+  service?: string;
+  processingTime?: number;
+  error?: string;
 };
 
 type RuntimeStats = {
@@ -44,48 +44,88 @@ function getPath(request: NextRequest) {
   return request.nextUrl.pathname.replace(/^\/api\/?/, "").replace(/\/+$/, "");
 }
 
-async function mapWithConcurrency<T, R>(items: T[], limit: number, worker: (item: T, index: number) => Promise<R>): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let nextIndex = 0;
-  const runWorker = async () => {
-    while (true) {
-      const index = nextIndex++;
-      if (index >= items.length) return;
-      results[index] = await worker(items[index], index);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, () => runWorker()));
-  return results;
+function backendHeaders() {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const key = process.env.EVO_BACKEND_API_KEY;
+  if (key) headers.Authorization = `Bearer ${key}`;
+  return headers;
 }
 
-function getStats() {
-  return {
-    total: stats.totalBypassed,
-    success: stats.successCount,
-    failure: stats.failureCount,
-    successRate: stats.successCount > 0
-      ? ((stats.successCount / (stats.successCount + stats.failureCount)) * 100).toFixed(2) + "%"
-      : "0%",
-    services: stats.serviceStats,
-    uptime: Math.floor((Date.now() - stats.uptime) / 1000)
-  };
+async function resolveWithBackend(url: string): Promise<ResolveResult> {
+  try {
+    const response = await fetch(`${BACKEND_URL}/api/v1/resolve`, {
+      method: "POST",
+      headers: backendHeaders(),
+      body: JSON.stringify({ url }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(15000)
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      return {
+        success: false,
+        service: data?.provider || "Unknown",
+        error: data?.error || `Resolver backend returned HTTP ${response.status}`
+      };
+    }
+    return {
+      success: Boolean(data?.success && data?.finalUrl),
+      destination: data?.finalUrl,
+      service: data?.provider || "Unknown",
+      processingTime: data?.durationMs,
+      error: data?.error
+    };
+  } catch (error) {
+    return {
+      success: false,
+      service: "Unknown",
+      error: error instanceof Error ? error.message : "Resolver backend unavailable"
+    };
+  }
 }
+
+type BypassResponse = {
+  success: boolean;
+  service?: string;
+  error?: string;
+};
 
 async function handle(request: NextRequest) {
   const path = getPath(request);
 
   if (request.method === "GET" && path === "health") {
-    return json({
-      status: "operational",
-      uptime: Math.floor((Date.now() - stats.uptime) / 1000),
-      timestamp: new Date().toISOString(),
-      version: "2.1.0",
-      platform: "vercel"
-    });
+    try {
+      const response = await fetch(`${BACKEND_URL}/health`, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(8000)
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.ok) {
+        return json({ status: "offline", backend: BACKEND_URL, version: "2.2.0" }, 503);
+      }
+      return json({
+        status: "operational",
+        backend: BACKEND_URL,
+        timestamp: new Date().toISOString(),
+        version: "2.2.0",
+        platform: "render"
+      });
+    } catch {
+      return json({ status: "offline", backend: BACKEND_URL, version: "2.2.0" }, 503);
+    }
   }
 
   if (request.method === "GET" && path === "stats") {
-    return json({ success: true, stats: getStats() });
+    return json({ success: true, stats: {
+      total: stats.totalBypassed,
+      success: stats.successCount,
+      failure: stats.failureCount,
+      successRate: stats.successCount > 0
+        ? ((stats.successCount / (stats.successCount + stats.failureCount)) * 100).toFixed(2) + "%"
+        : "0%",
+      services: stats.serviceStats,
+      uptime: Math.floor((Date.now() - stats.uptime) / 1000)
+    }});
   }
 
   if (request.method === "GET" && path === "supported") {
@@ -99,7 +139,16 @@ async function handle(request: NextRequest) {
   }
 
   if (request.method === "GET" && path === "test") {
-    return json({ success: true, message: "API is working!", timestamp: new Date().toISOString() });
+    try {
+      const response = await fetch(`${BACKEND_URL}/health`, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(8000)
+      });
+      const data = await response.json().catch(() => null);
+      return json({ success: response.ok && Boolean(data?.ok), message: response.ok ? "Render resolver is reachable" : "Resolver backend unavailable", timestamp: new Date().toISOString() }, response.ok ? 200 : 503);
+    } catch {
+      return json({ success: false, message: "Resolver backend unavailable", timestamp: new Date().toISOString() }, 503);
+    }
   }
 
   if (request.method === "POST" && path === "bypass") {
@@ -122,7 +171,7 @@ async function handle(request: NextRequest) {
       return json({ success: false, error: "A valid HTTP or HTTPS URL is required" }, 400);
     }
 
-    const result = await BypassService.bypass(parsed.toString());
+    const result = await resolveWithBackend(parsed.toString());
     if (result.success) {
       stats.totalBypassed++;
       stats.successCount++;
@@ -152,8 +201,6 @@ async function handle(request: NextRequest) {
       return json({ success: false, error: "Provide at most 100 URL strings per request" }, 400);
     }
 
-    // Keep provider traffic bounded even when a caller submits the full 100-link batch.
-    // Results remain in input order while only three provider requests run at once.
     const urls = body.urls as string[];
     const results = await mapWithConcurrency(urls, 3, async (url) => {
       try {
@@ -161,7 +208,7 @@ async function handle(request: NextRequest) {
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
           return { success: false, service: "Unknown", error: "A valid HTTP or HTTPS URL is required" };
         }
-        return await BypassService.bypass(parsed.toString());
+        return await resolveWithBackend(parsed.toString());
       } catch {
         return { success: false, service: "Unknown", error: "A valid HTTP or HTTPS URL is required" };
       }
@@ -188,6 +235,20 @@ async function handle(request: NextRequest) {
   }
 
   return json({ success: false, error: "Endpoint not found", path }, 404);
+}
+
+async function mapWithConcurrency<T, R>(items: T[], limit: number, worker: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const runWorker = async () => {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, () => runWorker()));
+  return results;
 }
 
 export async function GET(request: NextRequest) {
